@@ -3,9 +3,12 @@
 ## 数据链路
 
 ```text
-USB 相机图像
-  -> aruco_det
-  -> /aruco/pose（camera_optical_frame）
+/image_raw（usb_cam）
+  -> image_transport/republish
+  -> /image_raw/compressed
+  -> aruco/aruco_det_git_xy
+  -> /aruco/camera_pose（原始 PoseStamped）
+  -> /camera_link_state（滤波后 Odometry）
   -> aruco_to_docking_adapter
   -> /qr/tag_measurement（camera_link 轴向）
   -> /qr/tag_yaw_camera（目标前向相对相机航向）
@@ -38,6 +41,37 @@ odom_docking_controller
 ```yaml
 sim.publish_qr: false
 sim.publish_simulated_target: false
+```
+
+真实相机在当前实验中被假设为固定不动。因此首次锁定目标时，桥接节点会保存
+一次相机参考位姿；后续每帧真实二维码测量都使用该固定参考位姿转换到 `odom`。
+虚拟自车仍用当前 `/ego/pose` 生成它应看到的相对观测，但不能反过来使用当前
+虚拟自车航向解释固定相机的二维码测量。否则自车每转一次，目标航向和目标中心
+都会被重新旋转，形成“目标跟着自车一起转”和反复倒车的反馈环。
+
+如果实验中途确实移动了相机，需要重新锚定：
+
+```bash
+ros2 topic pub --once /qr/hybrid/reanchor std_msgs/msg/Bool "{data: true}"
+```
+
+RViz 中的橙色圆点是控制器当前选择的 `carrot` 预瞄点，不是二维码位置。
+正常情况下它应位于轨迹前方；如果橙色点跑到目标后方，通常是状态机进入了
+`BACK_UP`。当前静态二维码对接默认设置：
+
+```text
+use_measured_target_heading=false
+allow_backup=false
+```
+
+即默认只使用二维码 XY，不使用容易受平面法向误差影响的二维码航向，也不会
+为了到达固定 `2.8 m` 倒车起点而先向后退。近距离时规划器动态缩短直线尾段，
+从当前位姿直接生成前向样条。确实需要二维码朝向或允许倒车恢复时，可显式开启：
+
+```bash
+ros2 launch Docking_pkg docking_aruco_rviz.launch.py \
+  use_measured_target_heading:=true \
+  allow_backup:=true
 ```
 
 二维码安装在目标车后壁中心时：
@@ -110,14 +144,14 @@ prefer_velocity_heading:=false
 ## 编译
 
 ```bash
-cd /home/xmz/Dock_ws/aruco_ros2_ws
+cd /home/xmz/Dock_ws/smallbot_nvidia_2
 source /opt/ros/jazzy/setup.bash
-colcon build --symlink-install --packages-select aruco_det
+colcon build --symlink-install --packages-select aruco
 source install/setup.bash
 
 cd /home/xmz/Dock_ws
 source /opt/ros/jazzy/setup.bash
-source /home/xmz/Dock_ws/aruco_ros2_ws/install/setup.bash
+source /home/xmz/Dock_ws/smallbot_nvidia_2/install/setup.bash
 colcon build --symlink-install --packages-select Docking_pkg
 source install/setup.bash
 ```
@@ -128,21 +162,29 @@ source install/setup.bash
 ros2 launch Docking_pkg docking_aruco_rviz.launch.py \
   video_device:=/dev/video0 \
   primary_id:=0 \
-  marker_length:=0.08
+  marker_length:=0.08 \
+  image_width:=1280 \
+  image_height:=720
 ```
 
-USB2 相机默认使用该设备验证过的 YUYV 和 `best_effort` 图像 QoS。若需要
-减少 USB 带宽，也可以尝试 MJPEG：
+默认使用 `usb_cam` 的 `mjpeg2rgb` 输出和 1280×720 分辨率，因为当前 USB
+相机只在 MJPEG 模式下支持 1280×720。若设备只有 640×480 模式，三个值必须
+同时匹配实际硬件与重新标定结果：
 
 ```bash
 ros2 launch Docking_pkg docking_aruco_rviz.launch.py \
   video_device:=/dev/video2 \
-  pixel_format:=mjpeg \
-  image_qos_reliability:=best_effort
+  pixel_format:=yuyv2rgb \
+  image_width:=640 \
+  image_height:=480 \
+  camera_param_path:=/你的相机/opencv_camera.yaml
 ```
 
-若 MJPEG 运行一段时间后出现 `No new camera images`，应改回
-`pixel_format:=yuyv`；部分 USB2 相机驱动会在 MJPEG 取流时停滞。
+如果 MJPEG 驱动运行后停止出图，可尝试 640×480 的
+`pixel_format:=yuyv2rgb`，但不能只改像素格式而不改分辨率。
+`camera_param_path` 必须是 OpenCV `FileStorage` 格式，包含
+`camera_matrix` 和 `distortion_coefficients`；`camera_info_url` 则是
+`usb_cam` 使用的 ROS 标定格式，两者不能混用。
 
 目标锁定后可让目标沿 odom `+X` 缓慢移动，便于观察完整追赶：
 
@@ -175,7 +217,17 @@ ros2 topic pub --once /qr/hybrid/reanchor std_msgs/msg/Bool "{data: true}"
 
 ```bash
 ros2 launch Docking_pkg docking_aruco_rviz.launch.py \
-  start_camera:=false
+  start_camera:=false \
+  camera_raw_topic:=/你的相机/image_raw
+```
+
+该模式仍会启动 raw→compressed 转接。如果输入源已经直接发布压缩图像：
+
+```bash
+ros2 launch Docking_pkg docking_aruco_rviz.launch.py \
+  start_camera:=false \
+  start_republisher:=false \
+  camera_compressed_topic:=/你的相机/image_raw/compressed
 ```
 
 相机安装偏移与规划配置保持一致：
@@ -188,39 +240,36 @@ ros2 launch Docking_pkg docking_aruco_rviz.launch.py \
 桥接节点使用 launch 参数 `camera_mount_x/y/z` 作为相机安装偏移；目标姿态
 发布后由 `odom_docking_controller` 直接使用，不再依赖车体系规划器。
 
-查看 ArUco 检测效果：
-
-```bash
-ros2 launch Docking_pkg docking_aruco_rviz.launch.py show_camera_view:=true
-```
-
-该参数会另外打开标题为 `ArUco - XYZ in metres` 的 OpenCV 窗口。窗口可能被
-RViz 遮挡。默认 RViz 配置还包含 `ArUco Camera` Image 显示，Topic 为
-`/aruco_det_image`，也可以直接在 RViz 内查看检测画面。
+RViz 默认包含 `ArUco Camera` Image 显示，Topic 为 `/aruco_det_image`，
+可直接查看检测画面。
 
 ## 检查顺序
 
 ```bash
 # 1. 相机图像
-ros2 topic hz /usb_cam/image_raw
+ros2 topic hz /image_raw
+ros2 topic hz /image_raw/compressed
 
 # 2. 原始 ArUco 位姿，位置在相机光学坐标系下
-ros2 topic echo /aruco/pose --once
+ros2 topic echo /aruco/camera_pose --once
 
-# 3. 从后壁标记法向估计的目标前向航向
+# 3. 新 ArUco 节点滤波后的位置
+ros2 topic echo /camera_link_state --once
+
+# 4. 从后壁标记法向估计的目标前向航向
 ros2 topic echo /qr/tag_yaw_camera --once
 
-# 4. 桥接后的目标位姿，位于 odom
+# 5. 桥接后的目标位姿，位于 odom
 ros2 topic echo /hybrid_target/pose --once
 
-# 5. 兼容调试用的相机轴向相对位置
+# 6. 兼容调试用的相机轴向相对位置
 ros2 topic echo /qr/tag_position --once
 
-# 6. 仿真自车状态
+# 7. 仿真自车状态
 ros2 topic hz /ego/twist
 ros2 topic hz /ego/yaw
 
-# 7. 规划状态
+# 8. 规划状态
 ros2 topic echo /docking/status
 ```
 
@@ -239,9 +288,9 @@ RViz 的 Fixed Frame 设置成 `odom`。应能看到：
 
 ## 常见问题
 
-1. `/aruco/pose` 没有数据：检查 `/dev/video0`、图像话题、相机内参和
-   `primary_id`。
-2. 有 `/aruco/pose` 但 `/qr/tag_position` 没数据：检查时间戳是否过期，
+1. `/aruco/camera_pose` 没有数据：检查 `/dev/video0`、
+   `/image_raw/compressed`、相机内参和 `primary_id`。
+2. 有 `/aruco/camera_pose` 但 `/qr/tag_position` 没数据：检查时间戳是否过期，
    以及距离是否在 `[min_range, max_range]` 内。
 3. 红色目标位置偏差一个车身：确认
    `position_processor.tag_on_rear_face=true`，并检查实际车长是否为

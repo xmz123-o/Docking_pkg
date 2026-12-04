@@ -75,7 +75,14 @@ docking:
 ## 编译与运行
 
 ```bash
+cd /home/xmz/Dock_ws/smallbot_nvidia_2
+source /opt/ros/jazzy/setup.bash
+colcon build --symlink-install --packages-select aruco
+source install/setup.bash
+
 cd /home/xmz/Dock_ws
+source /opt/ros/jazzy/setup.bash
+source /home/xmz/Dock_ws/smallbot_nvidia_2/install/setup.bash
 colcon build --symlink-install --packages-select Docking_pkg
 source install/setup.bash
 
@@ -90,10 +97,13 @@ ros2 launch Docking_pkg docking_rviz.launch.py initial_x:=7.0 initial_y:=1.8
 
 # 真实 ArUco 目标 + 仿真自车轮速/横摆角 + RViz
 ros2 launch Docking_pkg docking_aruco_rviz.launch.py \
-  video_device:=/dev/video0 primary_id:=0 marker_length:=0.08
+  video_device:=/dev/video0 \
+  primary_id:=0 \
+  marker_length:=0.08
 ```
 
-真实二维码联调的完整步骤见
+该命令使用 `smallbot_nvidia_2/src/aruco` 中的新检测节点。真实二维码联调的
+完整步骤见
 [`docs/aruco_rviz_simulation.md`](docs/aruco_rviz_simulation.md)。
 
 `docking_rviz.launch.py` 会启动：
@@ -147,6 +157,19 @@ odom -> ego_base -> camera_link -> qr_tag -> target_base
 `/qr/tag_position`、`/ego/twist` 和 `/ego/yaw`，不依赖
 `/target/pose`。真实 ArUco 模式由
 `docking_aruco_rviz.launch.py` 关闭仿真二维码和目标，只保留仿真自车运动。
+新版定位链路为：
+
+```text
+/image_raw
+  -> image_transport/republish
+  -> /image_raw/compressed
+  -> aruco/aruco_det_git_xy
+  -> /aruco/camera_pose + /camera_link_state
+  -> aruco_to_docking_adapter.py
+  -> hybrid_target_bridge.py
+  -> odom_docking_controller.py
+```
+
 第一条有效二维码通过 `hybrid_target_bridge.py` 锁定到 `odom`，之后桥接节点
 根据虚拟自车运动生成新的相对观测，构成真实目标初始化、虚拟自车追踪的闭环。
 

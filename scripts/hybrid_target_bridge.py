@@ -430,6 +430,10 @@ class HybridTargetBridge(Node):
         self.measurement = None
         self.measurement_yaw_camera = None
         self.ego_pose = None
+        # 实际相机实验默认固定不动。真实 ArUco 测量必须始终用首次锁定时的
+        # 相机参考位姿解释；若改用不断转动的虚拟 ego 位姿，会把自车自身的
+        # 转向误当成目标转向，形成“目标跟着自车一起转”的正反馈。
+        self.measurement_reference_ego_pose = None
         self.anchored = False
         self.target_world = [0.0, 0.0]
         self.target_velocity_world = [0.0, 0.0]
@@ -498,6 +502,7 @@ class HybridTargetBridge(Node):
         self.anchored = False
         self.measurement = None
         self.measurement_yaw_camera = None
+        self.measurement_reference_ego_pose = None
         self.last_measurement_time = None
         self.first_measurement_time = None
         self.last_yaw_time = None
@@ -558,6 +563,7 @@ class HybridTargetBridge(Node):
             if yaw_age > self.heading_timeout:
                 return
 
+        self.measurement_reference_ego_pose = self.ego_pose
         self.update_target_heading_from_measurement()
         self.update_target_from_measurement()
         self.anchored = True
@@ -589,7 +595,9 @@ class HybridTargetBridge(Node):
         if age > self.heading_timeout:
             return
 
-        _, _, ego_yaw = self.ego_pose
+        if self.measurement_reference_ego_pose is None:
+            return
+        _, _, ego_yaw = self.measurement_reference_ego_pose
         candidate = measured_heading_to_world(
             self.measurement_yaw_camera,
             ego_yaw,
@@ -649,7 +657,9 @@ class HybridTargetBridge(Node):
             return
         if self.use_measured_target_heading:
             self.update_target_heading_from_measurement()
-        ego_x, ego_y, ego_yaw = self.ego_pose
+        if self.measurement_reference_ego_pose is None:
+            return
+        ego_x, ego_y, ego_yaw = self.measurement_reference_ego_pose
         tag_world_x, tag_world_y = measured_tag_to_world(
             self.measurement,
             ego_x,

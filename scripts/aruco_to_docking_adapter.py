@@ -5,6 +5,7 @@ import math
 
 import rclpy
 from geometry_msgs.msg import PointStamped, PoseStamped
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.time import Time
 from std_msgs.msg import Float64
@@ -32,6 +33,8 @@ class ArucoToDockingAdapter(Node):
             'max_range', 50.0).value
         self.axis_mode = self.declare_parameter(
             'axis_mode', 'optical_to_camera_link').value
+        self.input_type = self.declare_parameter(
+            'input_type', 'pose').value
 
         if not math.isfinite(self.stale_timeout) or self.stale_timeout <= 0.0:
             raise ValueError('stale_timeout 必须是有限正数')
@@ -44,21 +47,34 @@ class ArucoToDockingAdapter(Node):
         if self.axis_mode not in ('optical_to_camera_link', 'passthrough'):
             raise ValueError(
                 'axis_mode 必须是 optical_to_camera_link 或 passthrough')
+        if self.input_type not in ('pose', 'odometry'):
+            raise ValueError('input_type 必须是 pose 或 odometry')
 
         self.publisher = self.create_publisher(
             PointStamped, self.output_topic, 10)
         self.yaw_publisher = self.create_publisher(
             Float64, self.yaw_output_topic, 10)
-        self.subscription = self.create_subscription(
-            PoseStamped, self.input_topic, self.on_pose, 10)
+        if self.input_type == 'odometry':
+            self.subscription = self.create_subscription(
+                Odometry, self.input_topic, self.on_odometry, 10)
+        else:
+            self.subscription = self.create_subscription(
+                PoseStamped, self.input_topic, self.on_pose, 10)
 
         self.get_logger().info(
             f'适配器启动: {self.input_topic} -> {self.output_topic}, '
-            f'output_frame={self.output_frame}, axis_mode={self.axis_mode}')
+            f'input_type={self.input_type}, output_frame={self.output_frame}, '
+            f'axis_mode={self.axis_mode}')
 
     def on_pose(self, msg):
+        self.process_pose(msg.header, msg.pose)
+
+    def on_odometry(self, msg):
+        self.process_pose(msg.header, msg.pose.pose)
+
+    def process_pose(self, header, pose):
         age = (
-            self.get_clock().now() - Time.from_msg(msg.header.stamp)
+            self.get_clock().now() - Time.from_msg(header.stamp)
         ).nanoseconds / 1e9
         if age > self.stale_timeout:
             self.get_logger().warning(
@@ -66,7 +82,7 @@ class ArucoToDockingAdapter(Node):
                 throttle_duration_sec=2.0)
             return
 
-        p = msg.pose.position
+        p = pose.position
         if not all(math.isfinite(v) for v in (p.x, p.y, p.z)):
             self.get_logger().warning(
                 '丢弃非有限位姿', throttle_duration_sec=2.0)
@@ -91,7 +107,7 @@ class ArucoToDockingAdapter(Node):
             return
 
         out = PointStamped()
-        out.header.stamp = msg.header.stamp
+        out.header.stamp = header.stamp
         out.header.frame_id = self.output_frame
         out.point.x = x
         out.point.y = y
@@ -99,7 +115,7 @@ class ArucoToDockingAdapter(Node):
         self.publisher.publish(out)
 
         # 标记平面的 +Z 法向指向目标车后方，目标车前方取其反方向。
-        q = msg.pose.orientation
+        q = pose.orientation
         norm = math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
         if norm < 1e-9:
             return

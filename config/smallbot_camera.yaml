@@ -1,0 +1,12 @@
+%YAML:1.0
+---
+camera_matrix: !!opencv-matrix
+  rows: 3
+  cols: 3
+  dt: d
+  data: [787.70, 0.0, 681.31, 0.0, 784.26, 355.39, 0.0, 0.0, 1.0]
+distortion_coefficients: !!opencv-matrix
+  rows: 1
+  cols: 5
+  dt: d
+  data: [0.0424, -0.1282, 0.0, 0.0, 0.0]

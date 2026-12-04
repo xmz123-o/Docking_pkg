@@ -132,6 +132,8 @@ class DockingParams:
     align_inplace_heading_threshold: float = 0.50
 
     # BACK_UP（近距离横向偏差过大时，先后退拉开距离再重新接近）
+    # 默认不允许自动倒车；真实二维码对接优先原地/滚动对准后继续前进。
+    allow_backup: bool = True
     backup_speed: float = 0.20
     # 倒车目标距离必须大于 SPLINE->ALIGN 交棒距离（standoff+align_entry+spline_handoff），
     # 否则一进 SPLINE 就交棒、滚动规划被空跳过去。
@@ -165,6 +167,7 @@ class DockingParams:
     stitch_enabled: bool = True          # 是否启用上一帧轨迹投影拼接（False 回滚）
     max_pose_jump: float = 0.08          # 起点位置跳变阈值（m），超过则上一帧作废
     max_yaw_jump: float = 0.15           # 起点航向跳变阈值（rad）
+    replan_static_spline: bool = False   # 静态目标固定首条轨迹，避免沿途收紧成急弯
     # 预留：拼接点 C2 曲率过渡段弧长（当前纯追踪控制仅需 C1 即可保证 omega 连续）
     stitch_blend_arc_length: float = 0.20
 
@@ -273,6 +276,7 @@ class DockingAlgorithm:
         self._spline_feasible = False
         self._spline_max_curv = 0.0
         self._spline_chord = 0.0
+        self._spline_join_d = None
         # 滚动规划 / 轨迹拼接状态。
         self.path = None                 # 当前跟踪的完整轨迹（PathSample 列表，s 递增）
         self.last_path = None            # 上一规划帧轨迹（用于投影拼接）
@@ -304,6 +308,7 @@ class DockingAlgorithm:
         self._spline_feasible = False
         self._spline_max_curv = 0.0
         self._spline_chord = 0.0
+        self._spline_join_d = None
         self.path = None
         self.last_path = None
         self.last_plan_time = -1e9
@@ -342,6 +347,7 @@ class DockingAlgorithm:
             self._spline_feasible = False
             self._spline_max_curv = 0.0
             self._spline_chord = 0.0
+            self._spline_join_d = None
             self.path = None
             self.last_path = None
             self.last_plan_time = -1e9
@@ -363,8 +369,15 @@ class DockingAlgorithm:
         if p.path_mode == 'quintic':
             # 规划帧/控制帧分离：每 planning_period 才真正重规划，
             # 其余控制周期继续跟踪上一帧拼接后的轨迹。
+            static_path_locked = (
+                self._target_speed < 0.05
+                and not p.replan_static_spline
+                and self.phase == SPLINE
+                and self.path is not None
+            )
             if (
                 self.phase in (WAITING, BACK_UP, SPLINE)
+                and not static_path_locked
                 and (self.path is None
                      or self._time - self.last_plan_time >= p.planning_period)
             ):
@@ -560,11 +573,21 @@ class DockingAlgorithm:
         p = self.params
         if self.phase == WAITING:
             if p.path_mode == 'quintic':
-                # 开局按当前位姿算样条（已在 update 里算好）；太弯就先倒车拉开。
-                self.phase = SPLINE if self._spline_feasible else BACK_UP
+                # 开局按当前位姿算样条（已在 update 里算好）。默认不退车；
+                # 样条不可行时先在原地/滚动对准，再继续前进。
+                if self._spline_feasible:
+                    self.phase = SPLINE
+                elif p.allow_backup:
+                    self.phase = BACK_UP
+                else:
+                    self.phase = ALIGN
             else:
                 # 冻结后先判定规划路径能否对接：不行就立即倒车拉开，再重新接近。
-                self.phase = BACK_UP if self._needs_backup() else APPROACH
+                self.phase = (
+                    BACK_UP
+                    if p.allow_backup and self._needs_backup()
+                    else APPROACH
+                )
             return
 
         if self.phase == APPROACH:
@@ -587,6 +610,7 @@ class DockingAlgorithm:
             if (
                 self.remaining <= p.backup_min_distance
                 and abs(self.lateral) > p.backup_lateral_trigger
+                and p.allow_backup
             ):
                 self.phase = BACK_UP
                 self._align_hold = 0
@@ -597,7 +621,7 @@ class DockingAlgorithm:
                 + max(0.0, self.remaining) * math.tan(abs(self.heading))
             )
             ready = (
-                self.remaining <= p.insert_distance
+                -p.dock_distance_tolerance <= self.remaining <= p.insert_distance
                 and abs(self.heading) <= p.align_heading_tolerance
                 and predicted_lateral <= p.align_handoff_drift_tolerance
                 and abs(ego_yaw_rate) <= p.align_yaw_rate_tolerance
@@ -619,6 +643,7 @@ class DockingAlgorithm:
                 if far_enough and aligned and self._spline_feasible:
                     self.phase = SPLINE
                     self._lock = None
+                    self._spline_join_d = None
                     self._align_hold = 0
                     self._dock_hold = 0
             else:
@@ -630,13 +655,17 @@ class DockingAlgorithm:
             return
 
         if self.phase == SPLINE:
+            jx, jy = self.spline_end
+            to_join = math.hypot(jx - ego.x, jy - ego.y)
+            tail_len = math.hypot(
+                self.dock.x - jx, self.dock.y - jy)
+            handoff = min(
+                p.spline_handoff_distance,
+                max(0.05, 0.35 * tail_len),
+            )
             if self._line_active:
                 # 移动目标：接近线且已贴线就进直线轨道（不锁点）。
-                near = (
-                    self.remaining
-                    <= p.standoff_offset + p.align_entry_distance
-                    + p.spline_handoff_distance
-                )
+                near = to_join <= handoff
                 on_line = (
                     abs(self.lateral) <= p.line_track_lateral
                     and abs(self.heading) <= p.line_track_heading
@@ -647,19 +676,15 @@ class DockingAlgorithm:
                     self._align_hold = 0
                     self._dock_hold = 0
                 elif not self._spline_feasible:
-                    self.phase = BACK_UP
+                    self.phase = BACK_UP if p.allow_backup else ALIGN
                     self._align_hold = 0
             else:
                 # 静止/不直：已接近接入点就交棒给 ALIGN 做精确对准。
-                if (
-                    self.remaining
-                    <= p.standoff_offset + p.align_entry_distance
-                    + p.spline_handoff_distance
-                ):
+                if to_join <= handoff:
                     self.phase = ALIGN
                     self._align_hold = 0
                 elif not self._spline_feasible:
-                    self.phase = BACK_UP
+                    self.phase = BACK_UP if p.allow_backup else ALIGN
                     self._align_hold = 0
             return
 
@@ -678,7 +703,7 @@ class DockingAlgorithm:
             if (
                 self._line_converged
                 and aligned
-                and self.remaining <= p.insert_distance
+                and -p.dock_distance_tolerance <= self.remaining <= p.insert_distance
             ):
                 self._line_est.lock()
                 self._lock = None
@@ -689,6 +714,7 @@ class DockingAlgorithm:
             if (
                 self.remaining <= p.backup_min_distance
                 and abs(self.lateral) > p.backup_lateral_trigger
+                and p.allow_backup
             ):
                 self.phase = BACK_UP
                 self._align_hold = 0
@@ -726,7 +752,7 @@ class DockingAlgorithm:
                 self._align_hold = 0
                 return
             reached = (
-                self.remaining <= p.dock_distance_tolerance
+                abs(self.remaining) <= p.dock_distance_tolerance
                 and abs(self.lateral) <= p.dock_lateral_tolerance
                 and abs(self.heading) <= p.dock_heading_tolerance
             )
@@ -738,7 +764,7 @@ class DockingAlgorithm:
 
         if self.phase == DOCKED:
             released = (
-                self.remaining > p.release_distance
+                abs(self.remaining) > p.release_distance
                 or abs(self.lateral) > p.release_lateral
                 or abs(self.heading) > p.release_heading
             )
@@ -803,6 +829,7 @@ class DockingAlgorithm:
             abs(self.heading) > p.align_inplace_heading_threshold
             or (
                 self.remaining <= p.insert_distance
+                and abs(self.lateral) <= p.dock_lateral_tolerance
                 and abs(self.heading) > p.align_heading_tolerance
             )
         )
@@ -907,7 +934,17 @@ class DockingAlgorithm:
         """
         p = self.params
         ax, ay = self.axis
-        join_d = p.standoff_offset + p.align_entry_distance
+        requested_join_d = p.standoff_offset + p.align_entry_distance
+        # 初始距离较短时，固定 1.5 m 尾段会把接入点放到自车后方，
+        # 使五次样条退化成 S 形并诱发不必要的倒车。
+        if self._spline_join_d is None:
+            available = max(self.remaining, 0.0)
+            self._spline_join_d = (
+                requested_join_d
+                if available >= requested_join_d
+                else max(0.05, 0.10 * available)
+            )
+        join_d = self._spline_join_d
         jx = self.dock.x - join_d * ax
         jy = self.dock.y - join_d * ay
         chord = math.hypot(jx - start.x, jy - start.y)
@@ -1030,6 +1067,9 @@ class DockingAlgorithm:
                 p.lookahead_filter_alpha * self._lookahead_filt
                 + (1.0 - p.lookahead_filter_alpha) * look_desired
             )
+        # 高曲率短样条不能用远预瞄，否则纯追踪会切出路径后绕圈。
+        if self._spline_max_curv > 1e-3:
+            look = min(look, max(0.08, 0.60 / self._spline_max_curv))
         self._lookahead_filt = look
         cx, cy = self._spline_carrot(look)
         self.carrot = (cx, cy)

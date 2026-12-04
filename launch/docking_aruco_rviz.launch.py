@@ -1,6 +1,7 @@
 """真实 ArUco 目标位姿 + 仿真自车轮速/横摆角的 RViz 闭环。"""
 
 import os
+from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -13,24 +14,32 @@ from launch_ros.actions import Node
 
 def generate_launch_description():
     docking_share = get_package_share_directory("Docking_pkg")
-    aruco_share = get_package_share_directory("aruco_det")
+    aruco_share = get_package_share_directory("aruco")
 
     rviz_config = os.path.join(docking_share, "config", "docking.rviz")
-    default_camera_yaml = os.path.join(aruco_share, "config", "usb_camera.yaml")
-    aruco_launch = os.path.join(aruco_share, "launch", "usb_aruco.launch.py")
+    default_camera_yaml = os.path.join(
+        docking_share, "config", "smallbot_camera.yaml")
+    default_camera_info_yaml = os.path.join(
+        docking_share, "config", "smallbot_camera_info.yaml")
+    default_camera_info_url = Path(default_camera_info_yaml).as_uri()
+    aruco_launch = os.path.join(aruco_share, "launch", "aruco_det.launch.py")
 
     video_device = LaunchConfiguration("video_device")
     camera_param_path = LaunchConfiguration("camera_param_path")
+    camera_info_url = LaunchConfiguration("camera_info_url")
     marker_length = LaunchConfiguration("marker_length")
     primary_id = LaunchConfiguration("primary_id")
     start_camera = LaunchConfiguration("start_camera")
-    show_camera_view = LaunchConfiguration("show_camera_view")
+    start_republisher = LaunchConfiguration("start_republisher")
+    image_width = LaunchConfiguration("image_width")
+    image_height = LaunchConfiguration("image_height")
+    framerate = LaunchConfiguration("framerate")
     pixel_format = LaunchConfiguration("pixel_format")
-    image_qos_reliability = LaunchConfiguration("image_qos_reliability")
     ar_pose_stale_timeout = LaunchConfiguration("ar_pose_stale_timeout")
-    publish_aruco_tf = LaunchConfiguration("publish_aruco_tf")
     target_speed = LaunchConfiguration("target_speed")
     target_world_yaw = LaunchConfiguration("target_world_yaw")
+    use_measured_target_heading = LaunchConfiguration(
+        "use_measured_target_heading")
     mounting_yaw_offset = LaunchConfiguration("mounting_yaw_offset")
     prefer_velocity_heading = LaunchConfiguration("prefer_velocity_heading")
     live_target_update = LaunchConfiguration("live_target_update")
@@ -39,21 +48,64 @@ def generate_launch_description():
     camera_mount_y = LaunchConfiguration("camera_mount_y")
     camera_mount_z = LaunchConfiguration("camera_mount_z")
     use_rviz = LaunchConfiguration("rviz")
+    camera_raw_topic = LaunchConfiguration("camera_raw_topic")
+    camera_compressed_topic = LaunchConfiguration("camera_compressed_topic")
+    camera_frame_id = LaunchConfiguration("camera_frame_id")
+    allow_backup = LaunchConfiguration("allow_backup")
 
     camera_and_detector = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(aruco_launch),
         launch_arguments={
-            "start_camera": start_camera,
-            "start_detector": "true",
-            "view": show_camera_view,
-            "video_device": video_device,
-            "pixel_format": pixel_format,
-            "image_qos_reliability": image_qos_reliability,
-            "camera_param_path": camera_param_path,
-            "aruco_length": marker_length,
-            "primary_id": primary_id,
-            "publish_tf": publish_aruco_tf,
+            "camera_topic": camera_compressed_topic,
+            "output_topic": "/aruco_det_image",
+            "dictionary_type": "10",
+            "marker_length": marker_length,
+            "target_id": primary_id,
+            "camera_parameters": camera_param_path,
+            "camera_frame": camera_frame_id,
         }.items(),
+    )
+
+    camera = Node(
+        package="usb_cam",
+        executable="usb_cam_node_exe",
+        name="usb_cam",
+        output="screen",
+        condition=IfCondition(start_camera),
+        parameters=[
+            {
+                "video_device": video_device,
+                "image_width": image_width,
+                "image_height": image_height,
+                "framerate": framerate,
+                "pixel_format": pixel_format,
+                "io_method": "mmap",
+                "frame_id": camera_frame_id,
+                "camera_name": "smallbot_camera",
+                "camera_info_url": camera_info_url,
+                "brightness": -1,
+            }
+        ],
+        remappings=[
+            ("image_raw", camera_raw_topic),
+            ("camera_info", "/usb_cam/camera_info"),
+        ],
+    )
+
+    # 新 aruco 节点消费 CompressedImage；usb_cam 输出 raw，因此在两者之间
+    # 用 image_transport::republish 做无损接口适配。
+    image_republisher = Node(
+        package="image_transport",
+        executable="republish",
+        name="aruco_image_republisher",
+        output="screen",
+        condition=IfCondition(start_republisher),
+        arguments=["raw", "compressed"],
+        parameters=[{"in_transport": "raw", "out_transport": "compressed"}],
+        remappings=[
+            ("in", camera_raw_topic),
+            ("out/compressed", camera_compressed_topic),
+        ],
     )
 
     # 这里只把 ArUco 的光学坐标定义转换为规划器使用的 camera_link 轴。
@@ -64,7 +116,8 @@ def generate_launch_description():
         output="screen",
         parameters=[
             {
-                "input_topic": "/aruco/pose",
+                "input_topic": "/camera_link_state",
+                "input_type": "odometry",
                 "output_topic": "/qr/tag_measurement",
                 "yaw_output_topic": "/qr/tag_yaw_camera",
                 "mounting_yaw_offset": mounting_yaw_offset,
@@ -93,7 +146,7 @@ def generate_launch_description():
                 "twist_topic": "/hybrid_target/twist",
                 "marker_lifetime": 0.5,
                 "yaw_input_topic": "/qr/tag_yaw_camera",
-                "use_measured_target_heading": True,
+                "use_measured_target_heading": use_measured_target_heading,
                 "target_heading_filter_alpha": 0.25,
                 "heading_timeout": 1.0,
                 "heading_wait_timeout": 0.25,
@@ -210,6 +263,7 @@ def generate_launch_description():
                 "align_handoff_drift_tolerance": 0.008,
                 "align_inplace_heading_threshold": 0.50,
                 # BACK_UP（近距离横向偏差过大时先后退再接近）
+                "allow_backup": allow_backup,
                 "backup_speed": 0.20,
                 "backup_target_distance": 2.80,
                 "backup_lateral_trigger": 0.05,
@@ -244,10 +298,13 @@ def generate_launch_description():
                 "pose_filter_window": 10,
                 "pose_filter_min_samples": 3,
                 # 静止目标：关掉 LineEstimator（它拟合静止点云方向是退化的，
-                # 会把 dock 轴线带偏）。静止对接走 tag 航向 + SPLINE/ALIGN/INSERT。
+                # 会把 dock 轴线带偏）。默认只用 XY，走 SPLINE/ALIGN/INSERT。
                 "use_line_estimator": False,
                 # 轨迹拼接 + 滚动规划（100ms）
                 "path_mode": "quintic",
+                "replan_static_spline": False,
+                "spline_min_speed": 0.04,
+                "spline_max_curvature": 20.0,
                 "planning_period": 0.10,
                 "planning_delay": 0.02,
                 "stitch_enabled": True,
@@ -282,7 +339,12 @@ def generate_launch_description():
             DeclareLaunchArgument(
                 "camera_param_path",
                 default_value=default_camera_yaml,
-                description="相机内参 YAML；必须与当前相机和分辨率匹配",
+                description="OpenCV FileStorage 相机内参 YAML",
+            ),
+            DeclareLaunchArgument(
+                "camera_info_url",
+                default_value=default_camera_info_url,
+                description="usb_cam 使用的 ROS camera_info YAML URL",
             ),
             DeclareLaunchArgument(
                 "marker_length",
@@ -300,19 +362,29 @@ def generate_launch_description():
                 description="是否由本 launch 启动 usb_cam",
             ),
             DeclareLaunchArgument(
-                "show_camera_view",
-                default_value="false",
-                description="是否打开 ArUco 检测图像窗口",
+                "start_republisher",
+                default_value="true",
+                description="是否启动 raw -> compressed 图像转接节点",
+            ),
+            DeclareLaunchArgument(
+                "image_width",
+                default_value="1280",
+                description="相机图像宽度；需与内参 YAML 一致",
+            ),
+            DeclareLaunchArgument(
+                "image_height",
+                default_value="720",
+                description="相机图像高度；需与内参 YAML 一致",
+            ),
+            DeclareLaunchArgument(
+                "framerate",
+                default_value="10.0",
+                description="相机帧率",
             ),
             DeclareLaunchArgument(
                 "pixel_format",
-                default_value="yuyv",
-                description="USB 相机像素格式：mjpeg 或 yuyv",
-            ),
-            DeclareLaunchArgument(
-                "image_qos_reliability",
-                default_value="best_effort",
-                description="图像 QoS：实时调试推荐 best_effort",
+                default_value="mjpeg2rgb",
+                description="usb_cam 像素格式：yuyv2rgb 或 mjpeg2rgb",
             ),
             DeclareLaunchArgument(
                 "ar_pose_stale_timeout",
@@ -320,9 +392,19 @@ def generate_launch_description():
                 description="混合仿真允许的 ArUco 位姿最大延迟，单位 s",
             ),
             DeclareLaunchArgument(
-                "publish_aruco_tf",
-                default_value="false",
-                description="是否发布间歇的 camera_optical_frame -> aruco_0 TF",
+                "camera_raw_topic",
+                default_value="/image_raw",
+                description="usb_cam 输出的原始图像话题",
+            ),
+            DeclareLaunchArgument(
+                "camera_compressed_topic",
+                default_value="/image_raw/compressed",
+                description="新 aruco 检测节点订阅的压缩图像话题",
+            ),
+            DeclareLaunchArgument(
+                "camera_frame_id",
+                default_value="camera_optical_frame",
+                description="相机图像和 ArUco 原始位姿的 frame_id",
             ),
             DeclareLaunchArgument(
                 "target_speed",
@@ -333,6 +415,13 @@ def generate_launch_description():
                 "target_world_yaw",
                 default_value="0.0",
                 description="没有 ArUco 航向测量时的目标航向回退值，单位 rad",
+            ),
+            DeclareLaunchArgument(
+                "use_measured_target_heading",
+                default_value="false",
+                description=(
+                    "是否使用二维码平面法向估计目标航向；静态二维码默认只用 XY"
+                ),
             ),
             DeclareLaunchArgument(
                 "mounting_yaw_offset",
@@ -363,6 +452,11 @@ def generate_launch_description():
                 ),
             ),
             DeclareLaunchArgument(
+                "allow_backup",
+                default_value="false",
+                description="是否允许近距离对接失败时自动倒车恢复",
+            ),
+            DeclareLaunchArgument(
                 "camera_mount_x",
                 default_value="0.35",
                 description="相机光心在 ego_base 中的前向安装偏移，单位 m",
@@ -383,6 +477,8 @@ def generate_launch_description():
                 description="是否启动 RViz",
             ),
             camera_and_detector,
+            camera,
+            image_republisher,
             qr_adapter,
             target_bridge,
             ego_simulator,
