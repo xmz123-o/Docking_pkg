@@ -106,6 +106,12 @@ ros2 launch Docking_pkg docking_aruco_rviz.launch.py \
 完整步骤见
 [`docs/aruco_rviz_simulation.md`](docs/aruco_rviz_simulation.md)。
 
+不用 RViz 和仿真自车、切换到底盘轮速/IMU 的实车模式见
+[`docs/hardware_docking.md`](docs/hardware_docking.md)。
+
+交付给底盘控制侧的字段、话题和订阅约定见
+[`docs/control_handoff.md`](docs/control_handoff.md)。
+
 `docking_rviz.launch.py` 会启动：
 
 - `demo_sim_node`：模拟定位并发布车体位置；

@@ -88,6 +88,7 @@ install(TARGETS
 install(PROGRAMS
   scripts/aruco_to_docking_adapter.py
   scripts/hybrid_target_bridge.py
+  scripts/hardware_docking_controller.py
   scripts/docking_algorithm.py
   scripts/line_estimator.py
   scripts/moving_target_publisher.py
